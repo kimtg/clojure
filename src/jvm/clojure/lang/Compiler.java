@@ -252,22 +252,18 @@ static final Handle VAR_BOOTSTRAP_HANDLE =
 				false);
 
 //DynamicClassLoader
-static final public Var LOADER = Var.create().setDynamic();
+static final public Var LOADER = RT.COMPILER_LOADER;
 
 //String
-static final public Var SOURCE = Var.intern(Namespace.findOrCreate(Symbol.intern("clojure.core")),
-                                            Symbol.intern("*source-path*"), "NO_SOURCE_FILE").setDynamic();
+static final public Var SOURCE = RT.SOURCE;
 
 //String
-static final public Var SOURCE_PATH = Var.intern(Namespace.findOrCreate(Symbol.intern("clojure.core")),
-                                                 Symbol.intern("*file*"), "NO_SOURCE_PATH").setDynamic();
+static final public Var SOURCE_PATH = RT.SOURCE_PATH;
 
 //String
-static final public Var COMPILE_PATH = Var.intern(Namespace.findOrCreate(Symbol.intern("clojure.core")),
-                                                  Symbol.intern("*compile-path*"), null).setDynamic();
+static final public Var COMPILE_PATH = RT.COMPILE_PATH;
 //boolean
-static final public Var COMPILE_FILES = Var.intern(Namespace.findOrCreate(Symbol.intern("clojure.core")),
-                                                   Symbol.intern("*compile-files*"), Boolean.FALSE).setDynamic();
+static final public Var COMPILE_FILES = RT.COMPILE_FILES;
 
 static final public Var INSTANCE = Var.intern(Namespace.findOrCreate(Symbol.intern("clojure.core")),
                                               Symbol.intern("instance?"));
@@ -279,31 +275,11 @@ static final public Keyword disableLocalsClearingKey = Keyword.intern("disable-l
 static final public Keyword directLinkingKey = Keyword.intern("direct-linking");
 static final public Keyword elideMetaKey = Keyword.intern("elide-meta");
 
-static final public Var COMPILER_OPTIONS;
+static final public Var COMPILER_OPTIONS = RT.COMPILER_OPTIONS;
 
 static public Object getCompilerOption(Keyword k){
 	return RT.get(COMPILER_OPTIONS.deref(),k);
 }
-
-    static
-    {
-        Object compilerOptions = null;
-
-        for (Map.Entry e : System.getProperties().entrySet())
-        {
-            String name = (String) e.getKey();
-            String v = (String) e.getValue();
-            if (name.startsWith("clojure.compiler."))
-            {
-                compilerOptions = RT.assoc(compilerOptions,
-                        RT.keyword(null, name.substring(1 + name.lastIndexOf('.'))),
-                        RT.readString(v));
-            }
-        }
-
-        COMPILER_OPTIONS = Var.intern(Namespace.findOrCreate(Symbol.intern("clojure.core")),
-                Symbol.intern("*compiler-options*"), compilerOptions).setDynamic();
-    }
 
     static Object elideMeta(Object m){
         Collection<Object> elides = (Collection<Object>) getCompilerOption(elideMetaKey);
@@ -442,6 +418,7 @@ static class DefExpr implements Expr{
 	public final int line;
 	public final int column;
 	final static Method bindRootMethod = Method.getMethod("void bindRoot(Object)");
+	final static Method bindRootLazyMethod = Method.getMethod("void bindRootLazy(String, Class)");
 	final static Method setTagMethod = Method.getMethod("void setTag(clojure.lang.Symbol)");
 	final static Method setMetaMethod = Method.getMethod("void setMeta(clojure.lang.IPersistentMap)");
 	final static Method setDynamicMethod = Method.getMethod("clojure.lang.Var setDynamic(boolean)");
@@ -498,6 +475,56 @@ static class DefExpr implements Expr{
 			}
 	}
 
+	static final Type LAZY_FN_TYPE = Type.getType(LazyFn.class);
+	static final Method lazyFnCtor = Method.getMethod("void <init>(String, Class)");
+
+	static final class LazyFnExpr extends UntypedExpr {
+		final String fnClassName;
+
+		LazyFnExpr(String fnClassName){
+			this.fnClassName = fnClassName;
+		}
+
+		public Object eval(){
+			throw new UnsupportedOperationException("Cannot eval LazyFnExpr");
+		}
+
+		public void emit(C context, ObjExpr objx, GeneratorAdapter gen){
+			gen.newInstance(LAZY_FN_TYPE);
+			gen.dup();
+			gen.push(fnClassName);
+			gen.push(objx.objtype);
+			gen.invokeConstructor(LAZY_FN_TYPE, lazyFnCtor);
+			if(context == C.STATEMENT)
+				gen.pop();
+		}
+	}
+
+	private static Expr rewriteDefMeta(Expr meta){
+		if(!(meta instanceof MapExpr) || !RT.booleanCast(COMPILE_FILES.deref()))
+			return meta;
+		MapExpr me = (MapExpr) meta;
+		IPersistentVector kvs = me.keyvals;
+		int n = kvs.count();
+		IPersistentVector newKvs = null;
+		for(int i = 0; i < n; i += 2)
+			{
+			Expr k = (Expr) kvs.nth(i);
+			Expr v = (Expr) kvs.nth(i + 1);
+			if(k instanceof KeywordExpr && v instanceof FnExpr)
+				{
+				Keyword kw = ((KeywordExpr) k).k;
+				if((kw == inlineKey || kw == inlineAritiesKey) && ((FnExpr) v).canBindLazy())
+					{
+					if(newKvs == null)
+						newKvs = kvs;
+					newKvs = newKvs.assocN(i + 1, new LazyFnExpr(((FnExpr) v).internalName.replace('/', '.')));
+					}
+				}
+			}
+		return newKvs != null ? new MapExpr(newKvs) : meta;
+	}
+
 	public void emit(C context, ObjExpr objx, GeneratorAdapter gen){
 		objx.emitVar(gen, var);
 		if(isDynamic)
@@ -510,7 +537,7 @@ static class DefExpr implements Expr{
             if (initProvided || true)//includesExplicitMetadata((MapExpr) meta))
                 {
                 gen.dup();
-                meta.emit(C.EXPRESSION, objx, gen);
+                rewriteDefMeta(meta).emit(C.EXPRESSION, objx, gen);
                 gen.checkCast(IPERSISTENTMAP_TYPE);
                 gen.invokeVirtual(VAR_TYPE, setMetaMethod);
                 }
@@ -518,13 +545,22 @@ static class DefExpr implements Expr{
 		if(initProvided)
 			{
 			gen.dup();
-			if(init instanceof FnExpr)
+			if(init instanceof FnExpr && ((FnExpr) init).canBindLazy())
 				{
-				((FnExpr)init).emitForDefn(objx, gen);
+				gen.push(((FnExpr) init).internalName.replace('/', '.'));
+				gen.push(objx.objtype);
+				gen.invokeVirtual(VAR_TYPE, bindRootLazyMethod);
 				}
 			else
-				init.emit(C.EXPRESSION, objx, gen);
-			gen.invokeVirtual(VAR_TYPE, bindRootMethod);
+				{
+				if(init instanceof FnExpr)
+					{
+					((FnExpr)init).emitForDefn(objx, gen);
+					}
+				else
+					init.emit(C.EXPRESSION, objx, gen);
+				gen.invokeVirtual(VAR_TYPE, bindRootMethod);
+				}
 			}
 
 		if(context == C.STATEMENT)
@@ -2105,7 +2141,16 @@ static class InstanceMethodExpr extends MethodExpr{
 			target.emit(C.EXPRESSION, objx, gen);
 			//if(!method.getDeclaringClass().isInterface())
 			gen.checkCast(type);
-			MethodExpr.emitTypedArgs(objx, gen, method.getParameterTypes(), args);
+			IPersistentVector emitArgs = args;
+			if(method.getDeclaringClass() == MultiFn.class
+			   && "addMethod".equals(methodName)
+			   && args.count() == 2
+			   && args.nth(1) instanceof FnExpr
+			   && ((FnExpr) args.nth(1)).canBindLazy())
+				{
+				emitArgs = args.assocN(1, new DefExpr.LazyFnExpr(((FnExpr) args.nth(1)).internalName.replace('/', '.')));
+				}
+			MethodExpr.emitTypedArgs(objx, gen, method.getParameterTypes(), emitArgs);
 			gen.visitLineNumber(line, gen.mark());
 			if(context == C.RETURN)
 				{
@@ -4461,6 +4506,31 @@ static class StaticInvokeExpr implements Expr, MaybePrimitiveExpr{
 					}
 				}
 			IPersistentVector restArgs = RT.subvec(args,paramclasses.length - 1,args.count());
+			if("clojure/core$extend".equals(target.getInternalName()) && RT.booleanCast(COMPILE_FILES.deref()))
+				{
+				for(int i = 1; i < restArgs.count(); i += 2)
+					{
+					Expr e = (Expr) restArgs.nth(i);
+					if(e instanceof MapExpr)
+						{
+						MapExpr me = (MapExpr) e;
+						IPersistentVector kvs = me.keyvals;
+						IPersistentVector newKvs = null;
+						for(int j = 0; j < kvs.count(); j += 2)
+							{
+							Expr v = (Expr) kvs.nth(j + 1);
+							if(v instanceof FnExpr && ((FnExpr) v).canBindLazy())
+								{
+								if(newKvs == null)
+									newKvs = kvs;
+								newKvs = newKvs.assocN(j + 1, new DefExpr.LazyFnExpr(((FnExpr) v).internalName.replace('/', '.')));
+								}
+							}
+						if(newKvs != null)
+							restArgs = restArgs.assocN(i, new MapExpr(newKvs));
+						}
+					}
+				}
 			MethodExpr.emitArgsAsArray(restArgs,objx,gen);
 			gen.invokeStatic(Type.getType(ArraySeq.class), Method.getMethod("clojure.lang.ArraySeq create(Object[])"));
 			}
@@ -6049,14 +6119,24 @@ static final class NumericInference {
 		for(MethodInfo info : toSpecialize)
 			{
 			FnMethod spec = info.method.specMethod;
-			FnMethod.parseSpecBody(fn, spec, info.clauseForm, fn.canBeDirect);
 			boolean mismatch = false;
-			for(int i = 0; i < spec.reqParms.count(); i++)
+			try
 				{
-				if(((LocalBinding) spec.reqParms.nth(i)).recurMistmatch)
+				FnMethod.parseSpecBody(fn, spec, info.clauseForm, fn.canBeDirect);
+				}
+			catch(RuntimeException ex)
+				{
+				mismatch = true;
+				}
+			if(!mismatch)
+				{
+				for(int i = 0; i < spec.reqParms.count(); i++)
 					{
-					mismatch = true;
-					break;
+					if(((LocalBinding) spec.reqParms.nth(i)).recurMistmatch)
+						{
+						mismatch = true;
+						break;
+						}
 					}
 				}
 			if(!mismatch && spec.retClass.isPrimitive())
@@ -6340,6 +6420,10 @@ static public class FnExpr extends ObjExpr{
 
 	public final IPersistentCollection methods(){
 		return methods;
+	}
+
+	boolean canBindLazy(){
+		return RT.booleanCast(COMPILE_FILES.deref()) && !supportsMeta() && closes.count() == 0 && !isDeftype();
 	}
 
 	public void emitForDefn(ObjExpr objx, GeneratorAdapter gen){
@@ -9891,38 +9975,7 @@ static public Object resolveIn(Namespace n, Symbol sym, boolean allowPrivate) {
 
 
 static public Object maybeResolveIn(Namespace n, Symbol sym) {
-	//note - ns-qualified vars must already exist
-	if(sym.ns != null)
-		{
-		Namespace ns = namespaceFor(n, sym);
-		if(ns == null)
-			return HostExpr.maybeArrayClass(sym);
-		Var v = ns.findInternedVar(Symbol.intern(sym.name));
-		if(v == null)
-			return null;
-		return v;
-		}
-	else if(sym.name.indexOf('.') > 0 && !sym.name.endsWith(".") 
-			|| sym.name.charAt(0) == '[')
-		{
-		try {
-			return RT.classForName(sym.name);
-		} catch (Exception e) {
-			if (e instanceof ClassNotFoundException)
-				return null;
-			else
-				return Util.sneakyThrow(e);
-			}
-		}
-	else if(sym.equals(NS))
-			return RT.NS_VAR;
-		else if(sym.equals(IN_NS))
-				return RT.IN_NS_VAR;
-			else
-				{
-				Object o = n.getMapping(sym);
-				return o;
-				}
+	return RT.maybeResolveIn(n, sym);
 }
 
 
@@ -10158,12 +10211,7 @@ public static void pushNS(){
 }
 
 public static void pushNSandLoader(ClassLoader loader){
-	Var.pushThreadBindings(RT.map(Var.intern(Symbol.intern("clojure.core"),
-	                                         Symbol.intern("*ns*")).setDynamic(),
-	                              null,
-	                              RT.FN_LOADER_VAR, loader,
-	                              RT.READEVAL, RT.T
-	                              ));
+	RT.pushNSandLoader(loader);
 }
 
 public static ILookupThunk getLookupThunk(Object target, Keyword k){
@@ -10338,10 +10386,9 @@ public static Object compile(Reader rdr, String sourcePath, String sourceName) t
 		for(int n = 0;n<numInits;n++)
 			clinitgen.invokeStatic(objx.objtype, Method.getMethod("void __init" + n + "()"));
 
-		clinitgen.push(objx.internalName.replace('/','.'));
-		clinitgen.invokeStatic(RT_TYPE, Method.getMethod("Class classForName(String)"));
+		clinitgen.push(objx.objtype);
 		clinitgen.invokeVirtual(CLASS_TYPE,Method.getMethod("ClassLoader getClassLoader()"));
-		clinitgen.invokeStatic(Type.getType(Compiler.class), Method.getMethod("void pushNSandLoader(ClassLoader)"));
+		clinitgen.invokeStatic(RT_TYPE, Method.getMethod("void pushNSandLoader(ClassLoader)"));
 		clinitgen.mark(startTry);
 		clinitgen.invokeStatic(objx.objtype, Method.getMethod("void load()"));
 		clinitgen.mark(endTry);

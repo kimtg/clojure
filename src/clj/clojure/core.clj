@@ -4414,7 +4414,7 @@
     (ns-resolve ns nil sym))
   ([ns env sym]
     (when-not (contains? env sym)
-      (clojure.lang.Compiler/maybeResolveIn (the-ns ns) sym))))
+      (clojure.lang.RT/maybeResolveIn (the-ns ns) sym))))
 
 (defn resolve
   "same as (ns-resolve *ns* symbol) or (ns-resolve *ns* &env symbol)"
@@ -6005,7 +6005,7 @@
 
 (defmacro with-loading-context [& body]
   `((fn loading# [] 
-        (. clojure.lang.Var (pushThreadBindings {clojure.lang.Compiler/LOADER  
+        (. clojure.lang.Var (pushThreadBindings {clojure.lang.RT/COMPILER_LOADER  
                                                  (.getClassLoader (.getClass ^Object loading#))}))
         (try
          ~@body
@@ -8297,10 +8297,15 @@ fails, attempts to require sym's namespace and retries."
          new-mappings)))))
 
 (defn- load-data-readers []
-  (alter-var-root #'*data-readers*
-                  (fn [mappings]
-                    (reduce load-data-reader-file
-                            mappings (data-reader-urls)))))
+  (let [cl (.. Thread currentThread getContextClassLoader)
+        e1 (.getResources cl "data_readers.clj")
+        e2 (.getResources cl "data_readers.cljc")]
+    (when (or (.hasMoreElements e1) (.hasMoreElements e2))
+      (alter-var-root #'*data-readers*
+                      (fn [mappings]
+                        (reduce load-data-reader-file
+                                mappings (concat (enumeration-seq e1)
+                                                 (enumeration-seq e2))))))))
 
 (try
  (load-data-readers)

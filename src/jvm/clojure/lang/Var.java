@@ -85,6 +85,42 @@ static Keyword nameKey = Keyword.intern(null, "name");
 static Keyword nsKey = Keyword.intern(null, "ns");
 //static Keyword tagKey = Keyword.intern(null, "tag");
 
+static final class LazyRoot {
+	final String className;
+	final ClassLoader loader;
+	volatile Object value;
+
+	LazyRoot(String className, ClassLoader loader){
+		this.className = className;
+		this.loader = loader;
+	}
+
+	static Object instantiate(String className, ClassLoader loader){
+		try
+			{
+			return Class.forName(className, true, loader).getDeclaredConstructor().newInstance();
+			}
+		catch(Exception e)
+			{
+			throw Util.sneakyThrow(e);
+			}
+	}
+
+	Object resolve(){
+		Object v = this.value;
+		if(v == null)
+			{
+			synchronized(this)
+				{
+				v = this.value;
+				if(v == null)
+					this.value = v = instantiate(className, loader);
+				}
+			}
+		return v;
+	}
+}
+
 volatile Object root;
 
 volatile boolean dynamic = false;
@@ -227,7 +263,7 @@ public boolean isBound(){
 
 final public Object get(){
 	if(!threadBound.get())
-		return root;
+		return getRawRoot();
 	return deref();
 }
 
@@ -235,12 +271,12 @@ final public Object deref(){
 	TBox b = getThreadBinding();
 	if(b != null)
 		return b.val;
-	return root;
+	return getRawRoot();
 }
 
 public void setValidator(IFn vf){
 	if(hasRoot())
-		validate(vf, root);
+		validate(vf, getRawRoot());
 	validator = vf;
 }
 
@@ -291,8 +327,25 @@ public boolean isPublic(){
 	return !RT.booleanCast(meta().valAt(privateKey));
 }
 
+private Object resolveRoot(LazyRoot lr){
+	Object resolved = lr.resolve();
+	synchronized(this)
+		{
+		if(this.root == lr)
+			{
+			this.root = resolved;
+			return resolved;
+			}
+		Object cur = this.root;
+		return cur instanceof LazyRoot ? ((LazyRoot) cur).resolve() : cur;
+		}
+}
+
 final public Object getRawRoot(){
-		return root;
+	Object r = root;
+	if(r instanceof LazyRoot)
+		return resolveRoot((LazyRoot) r);
+	return r;
 }
 
 public Object getTag(){
@@ -307,20 +360,43 @@ final public boolean hasRoot(){
 	return !(root instanceof Unbound);
 }
 
+private void clearMacroMeta(){
+	IPersistentMap m = meta();
+	if(m != null && m.containsKey(macroKey))
+		resetMeta(m.without(macroKey));
+}
+
 //binding root always clears macro flag
 synchronized public void bindRoot(Object root){
 	validate(getValidator(), root);
 	Object oldroot = this.root;
+	if(oldroot instanceof LazyRoot && getWatches().count() > 0)
+		oldroot = ((LazyRoot) oldroot).resolve();
 	this.root = root;
 	++rev;
 	invalidateSwitchPoint();
-        alterMeta(dissoc, RT.list(macroKey));
+	clearMacroMeta();
     notifyWatches(oldroot,this.root);
+}
+
+synchronized public void bindRootLazy(String fnClassName, Class<?> ownerClass){
+	ClassLoader loader = ownerClass.getClassLoader();
+	if(getValidator() != null || getWatches().count() > 0)
+		{
+		bindRoot(LazyRoot.instantiate(fnClassName, loader));
+		return;
+		}
+	this.root = new LazyRoot(fnClassName, loader);
+	++rev;
+	invalidateSwitchPoint();
+	clearMacroMeta();
 }
 
 synchronized void swapRoot(Object root){
 	validate(getValidator(), root);
 	Object oldroot = this.root;
+	if(oldroot instanceof LazyRoot && getWatches().count() > 0)
+		oldroot = ((LazyRoot) oldroot).resolve();
 	this.root = root;
 	++rev;
 	invalidateSwitchPoint();
@@ -334,9 +410,9 @@ synchronized public void unbindRoot(){
 }
 
 synchronized public void commuteRoot(IFn fn) {
-	Object newRoot = fn.invoke(root);
+	Object oldroot = (root instanceof LazyRoot) ? ((LazyRoot) root).resolve() : root;
+	Object newRoot = fn.invoke(oldroot);
 	validate(getValidator(), newRoot);
-	Object oldroot = root;
 	this.root = newRoot;
 	++rev;
 	invalidateSwitchPoint();
@@ -344,9 +420,9 @@ synchronized public void commuteRoot(IFn fn) {
 }
 
 synchronized public Object alterRoot(IFn fn, ISeq args) {
-	Object newRoot = fn.applyTo(RT.cons(root, args));
+	Object oldroot = (root instanceof LazyRoot) ? ((LazyRoot) root).resolve() : root;
+	Object newRoot = fn.applyTo(RT.cons(oldroot, args));
 	validate(getValidator(), newRoot);
-	Object oldroot = root;
 	this.root = newRoot;
 	++rev;
 	invalidateSwitchPoint();

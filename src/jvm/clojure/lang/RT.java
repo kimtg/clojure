@@ -215,6 +215,28 @@ final static Var READER_RESOLVER = Var.intern(CLOJURE_NS, Symbol.intern("*reader
 final static Var IN_NS_VAR = Var.intern(CLOJURE_NS, Symbol.intern("in-ns"), F);
 final static Var NS_VAR = Var.intern(CLOJURE_NS, Symbol.intern("ns"), F);
 final static Var FN_LOADER_VAR = Var.intern(CLOJURE_NS, Symbol.intern("*fn-loader*"), null).setDynamic();
+static final public Var COMPILER_LOADER = Var.create().setDynamic();
+static final public Var SOURCE = Var.intern(CLOJURE_NS, Symbol.intern("*source-path*"), "NO_SOURCE_FILE").setDynamic();
+static final public Var SOURCE_PATH = Var.intern(CLOJURE_NS, Symbol.intern("*file*"), "NO_SOURCE_PATH").setDynamic();
+static final public Var COMPILE_PATH = Var.intern(CLOJURE_NS, Symbol.intern("*compile-path*"), null).setDynamic();
+static final public Var COMPILE_FILES = Var.intern(CLOJURE_NS, Symbol.intern("*compile-files*"), Boolean.FALSE).setDynamic();
+static final public Var COMPILER_OPTIONS = initCompilerOptions();
+
+private static Var initCompilerOptions(){
+	Object compilerOptions = null;
+	for(Map.Entry e : System.getProperties().entrySet())
+		{
+		String name = (String) e.getKey();
+		if(name.startsWith("clojure.compiler."))
+			{
+			String v = (String) e.getValue();
+			compilerOptions = RT.assoc(compilerOptions,
+			                           RT.keyword(null, name.substring(1 + name.lastIndexOf('.'))),
+			                           RT.readString(v));
+			}
+		}
+	return Var.intern(CLOJURE_NS, Symbol.intern("*compiler-options*"), compilerOptions).setDynamic();
+}
 static final Var PRINT_INITIALIZED = Var.intern(CLOJURE_NS, Symbol.intern("print-initialized"));
 static final Var PR_ON = Var.intern(CLOJURE_NS, Symbol.intern("pr-on"));
 //final static Var IMPORTS = Var.intern(CLOJURE_NS, Symbol.intern("*imports*"), DEFAULT_IMPORTS);
@@ -437,29 +459,60 @@ static public void load(String scriptbase) throws IOException, ClassNotFoundExce
 	load(scriptbase, true);
 }
 
+private static boolean isClassUpToDate(URL classURL, String classfile, URL cljURL, String scriptfile) throws IOException{
+	if("jar".equals(classURL.getProtocol()) && "jar".equals(cljURL.getProtocol()))
+		{
+		JarURLConnection classConn = (JarURLConnection) classURL.openConnection();
+		java.util.jar.JarFile classJar = classConn.getJarFile();
+		java.util.zip.ZipEntry classEntry = classJar.getEntry(classfile);
+		java.util.zip.ZipEntry cljEntry;
+		String classPath = classURL.getPath();
+		String cljPath = cljURL.getPath();
+		int bang = classPath.indexOf("!/");
+		if(bang >= 0 && cljPath.regionMatches(0, classPath, 0, bang + 2))
+			{
+			cljEntry = classJar.getEntry(scriptfile);
+			}
+		else
+			{
+			cljEntry = ((JarURLConnection) cljURL.openConnection()).getJarFile().getEntry(scriptfile);
+			}
+		if(classEntry == null)
+			return cljEntry == null;
+		if(cljEntry == null)
+			return true;
+		java.time.LocalDateTime classTime = classEntry.getTimeLocal();
+		java.time.LocalDateTime cljTime = cljEntry.getTimeLocal();
+		if(classTime != null && cljTime != null)
+			return classTime.compareTo(cljTime) >= 0;
+		}
+	return lastModified(classURL, classfile) >= lastModified(cljURL, scriptfile);
+}
+
 static public void load(String scriptbase, boolean failIfNotFound) throws IOException, ClassNotFoundException{
-	String classfile = scriptbase + LOADER_SUFFIX + ".class";
-	String cljfile = scriptbase + ".clj";
-	String cljcfile = scriptbase + ".cljc";
+	String classfile = scriptbase.concat(LOADER_SUFFIX).concat(".class");
+	String cljfile = scriptbase.concat(".clj");
+	String cljcfile = scriptbase.concat(".cljc");
 	String scriptfile = cljfile;
-	URL classURL = getResource(baseLoader(),classfile);
-	URL cljURL = getResource(baseLoader(), scriptfile);
+	ClassLoader loader = baseLoader();
+	URL classURL = getResource(loader, classfile);
+	URL cljURL = getResource(loader, scriptfile);
 	if(cljURL == null) {
 		scriptfile = cljcfile;
-		cljURL = getResource(baseLoader(), scriptfile);
+		cljURL = getResource(loader, scriptfile);
 	}
 	boolean loaded = false;
 
 	if((classURL != null &&
 	    (cljURL == null
-	     || lastModified(classURL, classfile) >= lastModified(cljURL, scriptfile)))
+	     || isClassUpToDate(classURL, classfile, cljURL, scriptfile)))
 	   || classURL == null) {
 		try {
 			Var.pushThreadBindings(
 					RT.mapUniqueKeys(CURRENT_NS, CURRENT_NS.deref(),
 					       WARN_ON_REFLECTION, WARN_ON_REFLECTION.deref()
 							,RT.UNCHECKED_MATH, RT.UNCHECKED_MATH.deref()));
-			loaded = (loadClassForName(scriptbase.replace('/', '.') + LOADER_SUFFIX) != null);
+			loaded = (loadClassForName(scriptbase.replace('/', '.').concat(LOADER_SUFFIX)) != null);
 		}
 		finally {
 			Var.popThreadBindings();
@@ -517,6 +570,54 @@ private synchronized static void doInit() {
 	finally {
 		Var.popThreadBindings();
 	}
+}
+
+static public void pushNSandLoader(ClassLoader loader){
+	Var.pushThreadBindings(RT.mapUniqueKeys(CURRENT_NS, null,
+	                                        FN_LOADER_VAR, loader,
+	                                        READEVAL, T));
+}
+
+static public Object maybeResolveIn(Namespace n, Symbol sym){
+	//note - ns-qualified vars must already exist
+	if(sym.ns != null)
+		{
+		Symbol nsSym = Symbol.intern(sym.ns);
+		Namespace ns = n.lookupAlias(nsSym);
+		if(ns == null)
+			ns = Namespace.find(nsSym);
+		if(ns == null)
+			{
+			if(sym.name.length() == 1 && sym.name.charAt(0) >= '1' && sym.name.charAt(0) <= '9')
+				return Compiler.HostExpr.maybeArrayClass(sym);
+			return null;
+			}
+		Var v = ns.findInternedVar(Symbol.intern(sym.name));
+		if(v == null)
+			return null;
+		return v;
+		}
+	else if(sym.name.indexOf('.') > 0 && !sym.name.endsWith(".")
+	        || sym.name.charAt(0) == '[')
+		{
+		try
+			{
+			return RT.classForName(sym.name);
+			}
+		catch(Exception e)
+			{
+			if(e instanceof ClassNotFoundException)
+				return null;
+			else
+				return Util.sneakyThrow(e);
+			}
+		}
+	else if(sym.equals(NAMESPACE))
+		return RT.NS_VAR;
+	else if(sym.equals(IN_NAMESPACE))
+		return RT.IN_NS_VAR;
+	else
+		return n.getMapping(sym);
 }
 
 static public int nextID(){
@@ -2185,11 +2286,11 @@ static public ClassLoader makeClassLoader() {
 }
 
 static public ClassLoader baseLoader(){
-	if(Compiler.LOADER.isBound())
-		return (ClassLoader) Compiler.LOADER.deref();
+	if(COMPILER_LOADER.isBound())
+		return (ClassLoader) COMPILER_LOADER.deref();
 	else if(booleanCast(USE_CONTEXT_CLASSLOADER.deref()))
 		return Thread.currentThread().getContextClassLoader();
-	return Compiler.class.getClassLoader();
+	return RT.class.getClassLoader();
 }
 
 static public InputStream resourceAsStream(ClassLoader loader, String name){
