@@ -1,0 +1,1 @@
+java -cp "target\clojure-1.13.0-master-SNAPSHOT.jar;target\spec.alpha-0.5.238.jar;target\core.specs.alpha-0.4.74.jar" clojure.main @args
