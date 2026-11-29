@@ -2332,7 +2332,17 @@
   timeout-val if the timeout (in milliseconds) is reached before a
   value is available. See also - realized?."
   {:added "1.0"
-   :static true}
+   :static true
+   :inline-arities #{1}
+   :inline (fn [ref]
+             (if (symbol? ref)
+               `(if (instance? clojure.lang.IDeref ~ref)
+                  (.deref ~(with-meta ref {:tag 'clojure.lang.IDeref}))
+                  (.get ~(with-meta ref {:tag 'java.util.concurrent.Future})))
+               `(let [r# ~ref]
+                  (if (instance? clojure.lang.IDeref r#)
+                    (.deref ^clojure.lang.IDeref r#)
+                    (.get ^java.util.concurrent.Future r#)))))}
   ([ref] (if (instance? clojure.lang.IDeref ref)
            (.deref ^clojure.lang.IDeref ref)
            (deref-future ref)))
@@ -2542,14 +2552,20 @@
 (defn volatile!
   "Creates and returns a Volatile with an initial value of val."
   {:added "1.7"
-   :tag clojure.lang.Volatile}
+   :tag clojure.lang.Volatile
+   :inline (fn [val] `(new clojure.lang.Volatile ~val))}
   [val]
   (clojure.lang.Volatile. val))
 
 (defn vreset!
   "Sets the value of volatile to newval without regard for the
    current value. Returns newval."
-  {:added "1.7"}
+  {:added "1.7"
+   :inline (fn [vol newval]
+             (if (symbol? vol)
+               `(.reset ~(with-meta vol {:tag 'clojure.lang.Volatile}) ~newval)
+               `(let [^clojure.lang.Volatile v# ~vol]
+                  (.reset v# ~newval))))}
   [^clojure.lang.Volatile vol newval]
   (.reset vol newval))
 
@@ -2559,12 +2575,42 @@
    was swapped in."
   {:added "1.7"}
   [vol f & args]
-  (let [v (with-meta vol {:tag 'clojure.lang.Volatile})]
-    `(.reset ~v (~f (.deref ~v) ~@args))))
+  (let [v (if (symbol? vol) (with-meta vol {:tag 'clojure.lang.Volatile}) nil)
+        resolved (when (and (symbol? f) (not (contains? &env f)))
+                   (clojure.lang.RT/maybeResolveIn *ns* f))
+        nargs (count args)
+        unchecked (boolean *unchecked-math*)
+        call (cond
+               (and (== nargs 0) (identical? resolved #'inc))
+               (if unchecked '.swapUncheckedInc '.swapInc)
+               (and (== nargs 0) (identical? resolved #'dec))
+               (if unchecked '.swapUncheckedDec '.swapDec)
+               (and (== nargs 0) (identical? resolved #'unchecked-inc))
+               '.swapUncheckedInc
+               (and (== nargs 0) (identical? resolved #'unchecked-dec))
+               '.swapUncheckedDec
+               (and (== nargs 1) (identical? resolved #'+))
+               (if unchecked '.swapUncheckedAdd '.swapAdd)
+               (and (== nargs 1) (identical? resolved #'-))
+               (if unchecked '.swapUncheckedSub '.swapSub)
+               (and (== nargs 1) (identical? resolved #'unchecked-add))
+               '.swapUncheckedAdd
+               (and (== nargs 1) (identical? resolved #'unchecked-subtract))
+               '.swapUncheckedSub)]
+    (if call
+      (if v
+        `(~call ~v ~@args)
+        `(let [^clojure.lang.Volatile v# ~vol]
+           (~call v# ~@args)))
+      (if v
+        `(.reset ~v (~f (.deref ~v) ~@args))
+        `(let [^clojure.lang.Volatile v# ~vol]
+           (.reset v# (~f (.deref v#) ~@args)))))))
 
 (defn volatile?
   "Returns true if x is a volatile."
-  {:added "1.7"}
+  {:added "1.7"
+   :inline (fn [x] `(instance? clojure.lang.Volatile ~x))}
   [x]
   (instance? clojure.lang.Volatile x))
 
@@ -2882,20 +2928,35 @@
   {:added "1.0"
    :static true}
   ([n]
-     (fn [rf]
-       (let [nv (volatile! n)]
-         (fn
-           ([] (rf))
-           ([result] (rf result))
-           ([result input]
-              (let [n @nv
-                    nn (vswap! nv dec)
-                    result (if (pos? n)
-                             (rf result input)
-                             result)]
-                (if (not (pos? nn))
-                  (ensure-reduced result)
-                  result)))))))
+     (if (instance? Long n)
+       (fn [rf]
+         (let [nv (volatile! (.longValue ^Long n))]
+           (fn
+             ([] (rf))
+             ([result] (rf result))
+             ([result input]
+                (let [n (.derefLong nv)
+                      nn (.swapDecLong nv)
+                      result (if (pos? n)
+                               (rf result input)
+                               result)]
+                  (if (not (pos? nn))
+                    (ensure-reduced result)
+                    result))))))
+       (fn [rf]
+         (let [nv (volatile! n)]
+           (fn
+             ([] (rf))
+             ([result] (rf result))
+             ([result input]
+                (let [n @nv
+                      nn (vswap! nv dec)
+                      result (if (pos? n)
+                               (rf result input)
+                               result)]
+                  (if (not (pos? nn))
+                    (ensure-reduced result)
+                    result))))))))
   ([n coll]
      (lazy-seq
       (when (pos? n) 
@@ -2929,17 +2990,28 @@
   {:added "1.0"
    :static true}
   ([n]
-     (fn [rf]
-       (let [nv (volatile! n)]
-         (fn
-           ([] (rf))
-           ([result] (rf result))
-           ([result input]
-              (let [n @nv]
-                (vswap! nv dec)
-                (if (pos? n)
-                  result
-                  (rf result input))))))))
+     (if (instance? Long n)
+       (fn [rf]
+         (let [nv (volatile! (.longValue ^Long n))]
+           (fn
+             ([] (rf))
+             ([result] (rf result))
+             ([result input]
+                (let [n (.derefLong nv)]
+                  (if (pos? n)
+                    (do (.swapDecLong nv) result)
+                    (rf result input)))))))
+       (fn [rf]
+         (let [nv (volatile! n)]
+           (fn
+             ([] (rf))
+             ([result] (rf result))
+             ([result input]
+                (let [n @nv]
+                  (vswap! nv dec)
+                  (if (pos? n)
+                    result
+                    (rf result input)))))))))
   ([n coll]
      (if (instance? clojure.lang.IDrop coll)
        (or
@@ -4338,16 +4410,28 @@
   {:added "1.0"
    :static true}
   ([n]
-     (fn [rf]
-       (let [iv (volatile! -1)]
-         (fn
-           ([] (rf))
-           ([result] (rf result))
-           ([result input]
-              (let [i (vswap! iv inc)]
-                (if (zero? (rem i n))
-                  (rf result input)
-                  result)))))))
+     (if (instance? Long n)
+       (let [n (long n)]
+         (fn [rf]
+           (let [iv (volatile! -1)]
+             (fn
+               ([] (rf))
+               ([result] (rf result))
+               ([result input]
+                  (let [i (.swapIncLong iv)]
+                    (if (zero? (rem i n))
+                      (rf result input)
+                      result)))))))
+       (fn [rf]
+         (let [iv (volatile! -1)]
+           (fn
+             ([] (rf))
+             ([result] (rf result))
+             ([result input]
+                (let [i (vswap! iv inc)]
+                  (if (zero? (rem i n))
+                    (rf result input)
+                    result))))))))
   ([n coll]
      (lazy-seq
       (when-let [s (seq coll)]
