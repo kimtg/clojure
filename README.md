@@ -2,6 +2,8 @@
 
 A fork of [Clojure](https://github.com/clojure/clojure) tracking upstream `master` (`1.13.0-master-SNAPSHOT`) with targeted improvements to **startup time**, **numeric compiler optimization**, and **`volatile!` runtime performance**.
 
+This fork is not affiliated with or endorsed by Rich Hickey or Nubank.
+
 See [readme-original.txt](readme-original.txt) for the original upstream Clojure README.
 
 ## Highlights
