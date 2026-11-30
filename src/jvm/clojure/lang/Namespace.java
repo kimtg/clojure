@@ -203,6 +203,91 @@ public Var refer(Symbol sym, Var var){
 
 }
 
+private static volatile IPersistentMap cachedCoreSrc;
+private static volatile IPersistentMap cachedCoreResult;
+
+static void invalidateCoreCache(){
+	cachedCoreSrc = null;
+}
+
+public void referAll(Namespace srcNs){
+	IPersistentMap srcMap = srcNs.getMappings();
+	if(srcNs == RT.CLOJURE_NS)
+		{
+		IPersistentMap cur = getMappings();
+		if(cur == RT.DEFAULT_IMPORTS)
+			{
+			IPersistentMap cSrc = cachedCoreSrc;
+			IPersistentMap cRes = cachedCoreResult;
+			if(cSrc == srcMap && cRes != null)
+				{
+				if(mappings.compareAndSet(RT.DEFAULT_IMPORTS, cRes))
+					return;
+				}
+			else
+				{
+				ITransientMap tmap = (ITransientMap) ((IEditableCollection) RT.DEFAULT_IMPORTS).asTransient();
+				for(ISeq s = srcMap.seq(); s != null; s = s.next())
+					{
+					IMapEntry e = (IMapEntry) s.first();
+					Object val = e.val();
+					if(val instanceof Var)
+						{
+						Var v = (Var) val;
+						if(v.ns == srcNs && v.isPublic())
+							{
+							Symbol sym = (Symbol) e.key();
+							Object existing = RT.DEFAULT_IMPORTS.valAt(sym);
+							if(existing == null || (existing != v && checkReplacement(sym, existing, v)))
+								tmap = tmap.assoc(sym, v);
+							}
+						}
+					}
+				IPersistentMap newMap = tmap.persistent();
+				cachedCoreResult = newMap;
+				cachedCoreSrc = srcMap;
+				if(mappings.compareAndSet(RT.DEFAULT_IMPORTS, newMap))
+					return;
+				}
+			}
+		}
+	for(;;)
+		{
+		IPersistentMap cur = getMappings();
+		ITransientMap tmap = (ITransientMap) ((IEditableCollection) cur).asTransient();
+		boolean changed = false;
+		for(ISeq s = srcMap.seq(); s != null; s = s.next())
+			{
+			IMapEntry e = (IMapEntry) s.first();
+			Object val = e.val();
+			if(val instanceof Var)
+				{
+				Var v = (Var) val;
+				if(v.ns == srcNs && v.isPublic())
+					{
+					Symbol sym = (Symbol) e.key();
+					Object existing = cur.valAt(sym);
+					if(existing == null)
+						{
+						tmap = tmap.assoc(sym, v);
+						changed = true;
+						}
+					else if(existing != v && checkReplacement(sym, existing, v))
+						{
+						tmap = tmap.assoc(sym, v);
+						changed = true;
+						}
+					}
+				}
+			}
+		if(!changed)
+			return;
+		IPersistentMap newMap = tmap.persistent();
+		if(mappings.compareAndSet(cur, newMap))
+			return;
+		}
+}
+
 public static Namespace findOrCreate(Symbol name){
 	Namespace ns = namespaces.get(name);
 	if(ns != null)

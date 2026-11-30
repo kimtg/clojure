@@ -6421,7 +6421,7 @@ static public class FnExpr extends ObjExpr{
 	}
 
 	boolean canBindLazy(){
-		return RT.booleanCast(COMPILE_FILES.deref()) && !supportsMeta() && closes.count() == 0 && !isDeftype();
+		return RT.booleanCast(COMPILE_FILES.deref()) && !hasMeta && closes.count() == 0 && !isDeftype();
 	}
 
 	public void emitForDefn(ObjExpr objx, GeneratorAdapter gen){

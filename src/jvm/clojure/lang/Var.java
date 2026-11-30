@@ -243,18 +243,43 @@ public static Var create(Object root){
 	return new Var(null, null, root);
 }
 
+private volatile boolean metaInitialized = false;
+
 Var(Namespace ns, Symbol sym){
 	this.ns = ns;
 	this.sym = sym;
 	this.threadBound = new AtomicBoolean(false);
 	this.root = new Unbound(this);
-	setMeta(PersistentHashMap.EMPTY);
 }
 
 Var(Namespace ns, Symbol sym, Object root){
 	this(ns, sym);
 	this.root = root;
 	++rev;
+}
+
+synchronized public IPersistentMap meta() {
+	if(!metaInitialized)
+		{
+		metaInitialized = true;
+		return super.resetMeta(new PersistentArrayMap(new Object[]{nameKey, sym, nsKey, ns}));
+		}
+	return super.meta();
+}
+
+synchronized public IPersistentMap resetMeta(IPersistentMap m) {
+	metaInitialized = true;
+	if(this.ns == RT.CLOJURE_NS)
+		Namespace.invalidateCoreCache();
+	return super.resetMeta(m);
+}
+
+synchronized public IPersistentMap alterMeta(IFn alter, ISeq args) {
+	if(!metaInitialized)
+		meta();
+	if(this.ns == RT.CLOJURE_NS)
+		Namespace.invalidateCoreCache();
+	return super.alterMeta(alter, args);
 }
 
 public boolean isBound(){
@@ -316,7 +341,10 @@ public void setMacro() {
 }
 
 public boolean isMacro(){
-	return RT.booleanCast(meta().valAt(macroKey));
+	if(!metaInitialized)
+		return false;
+	IPersistentMap m = meta();
+	return m != null && RT.booleanCast(m.valAt(macroKey));
 }
 
 //public void setExported(boolean state){
@@ -324,7 +352,10 @@ public boolean isMacro(){
 //}
 
 public boolean isPublic(){
-	return !RT.booleanCast(meta().valAt(privateKey));
+	if(!metaInitialized)
+		return true;
+	IPersistentMap m = meta();
+	return m == null || !RT.booleanCast(m.valAt(privateKey));
 }
 
 private Object resolveRoot(LazyRoot lr){
@@ -349,7 +380,10 @@ final public Object getRawRoot(){
 }
 
 public Object getTag(){
-	return meta().valAt(RT.TAG_KEY);
+	if(!metaInitialized)
+		return null;
+	IPersistentMap m = meta();
+	return m != null ? m.valAt(RT.TAG_KEY) : null;
 }
 
 public void setTag(Symbol tag) {
@@ -361,6 +395,8 @@ final public boolean hasRoot(){
 }
 
 private void clearMacroMeta(){
+	if(!metaInitialized)
+		return;
 	IPersistentMap m = meta();
 	if(m != null && m.containsKey(macroKey))
 		resetMeta(m.without(macroKey));

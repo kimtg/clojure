@@ -4379,25 +4379,27 @@
   clashes. Use :use in the ns macro in preference to calling this directly."
   {:added "1.0"}
   [ns-sym & filters]
-    (let [ns (or (find-ns ns-sym) (throw (new Exception (str "No namespace: " ns-sym))))
-          fs (apply hash-map filters)
-          nspublics (ns-publics ns)
-          rename (or (:rename fs) {})
-          exclude (set (:exclude fs))
-          to-do (if (= :all (:refer fs))
-                  (keys nspublics)
-                  (or (:refer fs) (:only fs) (keys nspublics)))]
-      (when (and to-do (not (instance? clojure.lang.Sequential to-do)))
-        (throw (new Exception ":only/:refer value must be a sequential collection of symbols")))
-      (doseq [sym to-do]
-        (when-not (exclude sym)
-          (let [v (nspublics sym)]
-            (when-not v
-              (throw (new java.lang.IllegalAccessError
-                          (if (get (ns-interns ns) sym)
-                            (str sym " is not public")
-                            (str sym " does not exist")))))
-            (. *ns* (refer (or (rename sym) sym) v)))))))
+    (let [ns (or (find-ns ns-sym) (throw (new Exception (str "No namespace: " ns-sym))))]
+      (if (nil? filters)
+        (.referAll ^clojure.lang.Namespace *ns* ns)
+        (let [fs (apply hash-map filters)
+              nspublics (ns-publics ns)
+              rename (or (:rename fs) {})
+              exclude (set (:exclude fs))
+              to-do (if (= :all (:refer fs))
+                      (keys nspublics)
+                      (or (:refer fs) (:only fs) (keys nspublics)))]
+          (when (and to-do (not (instance? clojure.lang.Sequential to-do)))
+            (throw (new Exception ":only/:refer value must be a sequential collection of symbols")))
+          (doseq [sym to-do]
+            (when-not (exclude sym)
+              (let [v (nspublics sym)]
+                (when-not v
+                  (throw (new java.lang.IllegalAccessError
+                              (if (get (ns-interns ns) sym)
+                                (str sym " is not public")
+                                (str sym " does not exist")))))
+                (. *ns* (refer (or (rename sym) sym) v)))))))))
 
 (defn ns-refers
   "Returns a map of the refer mappings for the namespace."
@@ -8432,22 +8434,23 @@ fails, attempts to require sym's namespace and retries."
   [x] (instance? java.net.URI x))
 
 (defonce ^:private tapset (atom #{}))
-(defonce ^:private ^java.util.concurrent.ArrayBlockingQueue tapq (java.util.concurrent.ArrayBlockingQueue. 1024))
+(defonce ^:private tapq (delay (java.util.concurrent.ArrayBlockingQueue. 1024)))
 
 (defonce ^:private tap-loop
   (delay
-   (doto (Thread.
-          #(let [t (.take tapq)
-                 x (if (identical? ::tap-nil t) nil t)
-                 taps @tapset]
-             (doseq [tap taps]
-               (try
-                 (tap x)
-                 (catch Throwable ex)))
-             (recur))
-          "clojure.core/tap-loop")
-     (.setDaemon true)
-     (.start))))
+   (let [^java.util.concurrent.ArrayBlockingQueue q @tapq]
+     (doto (Thread.
+            #(let [t (.take q)
+                   x (if (identical? ::tap-nil t) nil t)
+                   taps @tapset]
+               (doseq [tap taps]
+                 (try
+                   (tap x)
+                   (catch Throwable ex)))
+               (recur))
+            "clojure.core/tap-loop")
+       (.setDaemon true)
+       (.start)))))
 
 (defn add-tap
   "adds f, a fn of one argument, to the tap set. This function will be called with anything sent via tap>.
@@ -8473,7 +8476,7 @@ fails, attempts to require sym's namespace and retries."
   {:added "1.10"}
   [x]
   (force tap-loop)
-  (.offer tapq (if (nil? x) ::tap-nil x)))
+  (.offer ^java.util.concurrent.ArrayBlockingQueue @tapq (if (nil? x) ::tap-nil x)))
 
 (defn tap->
   "Sends x to any taps, drops if tap queue is full, returns x."
