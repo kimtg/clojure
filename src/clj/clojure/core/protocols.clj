@@ -178,6 +178,29 @@
    semantics (just different arg order)."
   (kv-reduce [amap f init]))
 
+(extend-protocol IKVReduce
+  nil
+  (kv-reduce
+   [_ f init]
+   init)
+
+  ;;slow path default
+  java.lang.Object
+  (kv-reduce
+   [amap f init]
+   (let [rf (fn [ret ^java.util.Map$Entry me]
+              (f ret
+                 (.getKey me)
+                 (.getValue me)))]
+     (if (instance? clojure.lang.IReduceInit amap)
+       (.reduce ^clojure.lang.IReduceInit amap rf init)
+       (coll-reduce amap rf init))))
+
+  clojure.lang.IKVReduce
+  (kv-reduce
+   [amap f init]
+   (.kvreduce amap f init)))
+
 (defprotocol Datafiable
   :extend-via-metadata true
 

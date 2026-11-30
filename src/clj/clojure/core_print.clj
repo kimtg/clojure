@@ -13,6 +13,10 @@
 (import '(java.io Writer))
 
 (set! *warn-on-reflection* true)
+(defmulti print-method (fn [x writer]
+                         (let [t (get (meta x) :type)]
+                           (if (keyword? t) t (class x)))))
+(defmulti print-dup (fn [x writer] (class x)))
 (def ^:dynamic
  ^{:doc "*print-length* controls how many items of each collection the
   printer will print. If it is bound to logical false, there is no
@@ -586,3 +590,18 @@
                      (.append sb ^chars str-cbuf ^int off ^int len)))))
         java.io.BufferedWriter.
         (java.io.PrintWriter. ^boolean autoflush?)))))
+
+(when-let [v (find-var 'clojure.core/register-eduction-print-method)]
+  (when (.hasRoot ^clojure.lang.Var v)
+    ((.getRawRoot ^clojure.lang.Var v))))
+
+(when (and (find-ns 'clojure.instant)
+           (not (contains? (loaded-libs) 'clojure.instant)))
+  (when-let [v (find-var 'clojure.instant/read-instant-date)]
+    (.getRawRoot ^clojure.lang.Var v)))
+
+(when (and (find-ns 'clojure.uuid)
+           (not (contains? (loaded-libs) 'clojure.uuid)))
+  (when-let [v (find-var 'clojure.uuid/default-uuid-reader)]
+    (.getRawRoot ^clojure.lang.Var v)))
+

@@ -121,6 +121,117 @@ static final class LazyRoot {
 	}
 }
 
+static final class LazyMeta {
+	private static final java.util.concurrent.ConcurrentHashMap<Class<?>, java.lang.reflect.Method> META_METHODS =
+			new java.util.concurrent.ConcurrentHashMap<Class<?>, java.lang.reflect.Method>();
+
+	final String metaClassName;
+	final ClassLoader loader;
+	final int id;
+	final boolean isPrivate;
+	volatile boolean isMacro;
+
+	LazyMeta(String metaClassName, ClassLoader loader, int id, boolean isPrivate, boolean isMacro){
+		this.metaClassName = metaClassName;
+		this.loader = loader;
+		this.id = id;
+		this.isPrivate = isPrivate;
+		this.isMacro = isMacro;
+	}
+
+	IPersistentMap resolve(Symbol sym, Namespace ns){
+		try
+			{
+			Class<?> cls = Class.forName(metaClassName, true, loader);
+			java.lang.reflect.Method m = META_METHODS.get(cls);
+			if(m == null)
+				{
+				m = cls.getMethod("meta", int.class);
+				META_METHODS.put(cls, m);
+				}
+			IPersistentMap map = (IPersistentMap) m.invoke(null, id);
+			map = map.assoc(nameKey, sym).assoc(nsKey, ns);
+			if(isMacro)
+				map = map.assoc(macroKey, RT.T);
+			else if(map.containsKey(macroKey))
+				map = map.without(macroKey);
+			return map;
+			}
+		catch(Exception e)
+			{
+			throw Util.sneakyThrow(e);
+			}
+	}
+}
+
+static final class LazyLoadRoot {
+	static final java.util.concurrent.ConcurrentHashMap<String, Thread> LOADING = new java.util.concurrent.ConcurrentHashMap<String, Thread>();
+	final String scriptbase;
+	final Var targetVar;
+	final boolean isMacro;
+
+	LazyLoadRoot(String scriptbase, Var targetVar, boolean isMacro){
+		this.scriptbase = scriptbase;
+		this.targetVar = targetVar;
+		this.isMacro = isMacro;
+	}
+
+	Object resolve(){
+		if(LOADING.get(scriptbase) == Thread.currentThread())
+			return null;
+		synchronized(RT.REQUIRE_LOCK)
+			{
+			if(targetVar.root == this)
+				{
+				if(LOADING.get(scriptbase) == Thread.currentThread())
+					return null;
+				LOADING.put(scriptbase, Thread.currentThread());
+				try
+					{
+					RT.load(scriptbase);
+					}
+				catch(Exception e)
+					{
+					throw Util.sneakyThrow(e);
+					}
+				finally
+					{
+					LOADING.remove(scriptbase);
+					}
+				}
+			}
+		Object r = targetVar.root;
+		if(r == this)
+			throw new IllegalStateException("Lazy load of " + scriptbase + " did not bind " + targetVar);
+		return r instanceof LazyRoot ? targetVar.resolveRoot((LazyRoot) r) : r;
+	}
+}
+
+static final class LazyValueRoot {
+	final IFn supplier;
+	volatile boolean resolved = false;
+	Object value;
+
+	LazyValueRoot(IFn supplier){
+		this.supplier = supplier;
+	}
+
+	Object resolve(){
+		if(!resolved)
+			{
+			synchronized(this)
+				{
+				if(!resolved)
+					{
+					value = supplier.invoke();
+					resolved = true;
+					}
+				}
+			}
+		return value;
+	}
+}
+
 volatile Object root;
 
 volatile boolean dynamic = false;
@@ -244,6 +355,7 @@ public static Var create(Object root){
 }
 
 private volatile boolean metaInitialized = false;
+private volatile LazyMeta lazyMeta = null;
 
 Var(Namespace ns, Symbol sym){
 	this.ns = ns;
@@ -258,7 +370,21 @@ Var(Namespace ns, Symbol sym, Object root){
 	++rev;
 }
 
-synchronized public IPersistentMap meta() {
+public IPersistentMap meta() {
+	Object r = this.root;
+	if(r instanceof LazyLoadRoot)
+		((LazyLoadRoot) r).resolve();
+	return metaSync();
+}
+
+synchronized private IPersistentMap metaSync() {
+	LazyMeta lm = this.lazyMeta;
+	if(lm != null)
+		{
+		IPersistentMap m = lm.resolve(sym, ns);
+		this.lazyMeta = null;
+		return super.resetMeta(m);
+		}
 	if(!metaInitialized)
 		{
 		metaInitialized = true;
@@ -268,18 +394,25 @@ synchronized public IPersistentMap meta() {
 }
 
 synchronized public IPersistentMap resetMeta(IPersistentMap m) {
+	this.lazyMeta = null;
 	metaInitialized = true;
 	if(this.ns == RT.CLOJURE_NS)
 		Namespace.invalidateCoreCache();
 	return super.resetMeta(m);
 }
 
-synchronized public IPersistentMap alterMeta(IFn alter, ISeq args) {
-	if(!metaInitialized)
-		meta();
-	if(this.ns == RT.CLOJURE_NS)
-		Namespace.invalidateCoreCache();
-	return super.alterMeta(alter, args);
+public IPersistentMap alterMeta(IFn alter, ISeq args) {
+	Object r = this.root;
+	if(r instanceof LazyLoadRoot)
+		((LazyLoadRoot) r).resolve();
+	synchronized(this)
+		{
+		if(this.lazyMeta != null || !metaInitialized)
+			metaSync();
+		if(this.ns == RT.CLOJURE_NS)
+			Namespace.invalidateCoreCache();
+		return super.alterMeta(alter, args);
+		}
 }
 
 public boolean isBound(){
@@ -336,14 +469,33 @@ public void setMeta(IPersistentMap m) {
     resetMeta(m.assoc(nameKey, sym).assoc(nsKey, ns));
 }
 
-public void setMacro() {
+synchronized public void setMetaLazy(String metaClassName, Class<?> ownerClass, int id, boolean isPrivate, boolean isMacro) {
+	this.lazyMeta = new LazyMeta(metaClassName, ownerClass.getClassLoader(), id, isPrivate, isMacro);
+	this.metaInitialized = true;
+	if(this.ns == RT.CLOJURE_NS)
+		Namespace.invalidateCoreCache();
+}
+
+synchronized public void setMacro() {
+	LazyMeta lm = this.lazyMeta;
+	if(lm != null)
+		{
+		lm.isMacro = true;
+		return;
+		}
     alterMeta(assoc, RT.list(macroKey, RT.T));
 }
 
 public boolean isMacro(){
+	Object r = this.root;
+	if(r instanceof LazyLoadRoot)
+		return ((LazyLoadRoot) r).isMacro;
+	LazyMeta lm = this.lazyMeta;
+	if(lm != null)
+		return lm.isMacro;
 	if(!metaInitialized)
 		return false;
-	IPersistentMap m = meta();
+	IPersistentMap m = metaSync();
 	return m != null && RT.booleanCast(m.valAt(macroKey));
 }
 
@@ -352,9 +504,12 @@ public boolean isMacro(){
 //}
 
 public boolean isPublic(){
+	LazyMeta lm = this.lazyMeta;
+	if(lm != null)
+		return !lm.isPrivate;
 	if(!metaInitialized)
 		return true;
-	IPersistentMap m = meta();
+	IPersistentMap m = metaSync();
 	return m == null || !RT.booleanCast(m.valAt(privateKey));
 }
 
@@ -372,15 +527,32 @@ private Object resolveRoot(LazyRoot lr){
 		}
 }
 
+private Object resolveValueRoot(LazyValueRoot lvr){
+	Object resolved = lvr.resolve();
+	synchronized(this)
+		{
+		if(this.root == lvr)
+			{
+			this.root = resolved;
+			return resolved;
+			}
+		return this.root;
+		}
+}
+
 final public Object getRawRoot(){
 	Object r = root;
 	if(r instanceof LazyRoot)
 		return resolveRoot((LazyRoot) r);
+	if(r instanceof LazyLoadRoot)
+		return ((LazyLoadRoot) r).resolve();
+	if(r instanceof LazyValueRoot)
+		return resolveValueRoot((LazyValueRoot) r);
 	return r;
 }
 
 public Object getTag(){
-	if(!metaInitialized)
+	if(!metaInitialized && this.lazyMeta == null && !(this.root instanceof LazyLoadRoot))
 		return null;
 	IPersistentMap m = meta();
 	return m != null ? m.valAt(RT.TAG_KEY) : null;
@@ -391,13 +563,24 @@ public void setTag(Symbol tag) {
 }
 
 final public boolean hasRoot(){
-	return !(root instanceof Unbound);
+	Object r = root;
+	if(r instanceof Unbound)
+		return false;
+	if(r instanceof LazyLoadRoot)
+		return LazyLoadRoot.LOADING.get(((LazyLoadRoot) r).scriptbase) != Thread.currentThread();
+	return true;
 }
 
 private void clearMacroMeta(){
+	LazyMeta lm = this.lazyMeta;
+	if(lm != null)
+		{
+		lm.isMacro = false;
+		return;
+		}
 	if(!metaInitialized)
 		return;
-	IPersistentMap m = meta();
+	IPersistentMap m = metaSync();
 	if(m != null && m.containsKey(macroKey))
 		resetMeta(m.without(macroKey));
 }
@@ -406,8 +589,13 @@ private void clearMacroMeta(){
 synchronized public void bindRoot(Object root){
 	validate(getValidator(), root);
 	Object oldroot = this.root;
-	if(oldroot instanceof LazyRoot && getWatches().count() > 0)
-		oldroot = ((LazyRoot) oldroot).resolve();
+	if(getWatches().count() > 0)
+		{
+		if(oldroot instanceof LazyRoot)
+			oldroot = ((LazyRoot) oldroot).resolve();
+		else if(oldroot instanceof LazyValueRoot)
+			oldroot = ((LazyValueRoot) oldroot).resolve();
+		}
 	this.root = root;
 	++rev;
 	invalidateSwitchPoint();
@@ -428,11 +616,28 @@ synchronized public void bindRootLazy(String fnClassName, Class<?> ownerClass){
 	clearMacroMeta();
 }
 
+synchronized public void bindRootLazyLoad(String scriptbase, boolean isMacro){
+	this.root = new LazyLoadRoot(scriptbase, this, isMacro);
+	++rev;
+	invalidateSwitchPoint();
+}
+
+synchronized public void bindRootLazyValue(IFn supplier){
+	this.root = new LazyValueRoot(supplier);
+	++rev;
+	invalidateSwitchPoint();
+}
+
 synchronized void swapRoot(Object root){
 	validate(getValidator(), root);
 	Object oldroot = this.root;
-	if(oldroot instanceof LazyRoot && getWatches().count() > 0)
-		oldroot = ((LazyRoot) oldroot).resolve();
+	if(getWatches().count() > 0)
+		{
+		if(oldroot instanceof LazyRoot)
+			oldroot = ((LazyRoot) oldroot).resolve();
+		else if(oldroot instanceof LazyValueRoot)
+			oldroot = ((LazyValueRoot) oldroot).resolve();
+		}
 	this.root = root;
 	++rev;
 	invalidateSwitchPoint();
@@ -446,7 +651,7 @@ synchronized public void unbindRoot(){
 }
 
 synchronized public void commuteRoot(IFn fn) {
-	Object oldroot = (root instanceof LazyRoot) ? ((LazyRoot) root).resolve() : root;
+	Object oldroot = getRawRoot();
 	Object newRoot = fn.invoke(oldroot);
 	validate(getValidator(), newRoot);
 	this.root = newRoot;
@@ -456,7 +661,7 @@ synchronized public void commuteRoot(IFn fn) {
 }
 
 synchronized public Object alterRoot(IFn fn, ISeq args) {
-	Object oldroot = (root instanceof LazyRoot) ? ((LazyRoot) root).resolve() : root;
+	Object oldroot = getRawRoot();
 	Object newRoot = fn.applyTo(RT.cons(oldroot, args));
 	validate(getValidator(), newRoot);
 	this.root = newRoot;

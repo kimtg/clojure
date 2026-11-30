@@ -3808,10 +3808,7 @@
 
 (def ^:dynamic ^{:private true} print-initialized false)
 
-(defmulti print-method (fn [x writer]
-                         (let [t (get (meta x) :type)]
-                           (if (keyword? t) t (class x)))))
-(defmulti print-dup (fn [x writer] (class x)))
+(declare print-method print-dup)
 
 (defn pr-on
   {:private true
@@ -4380,8 +4377,12 @@
   {:added "1.0"}
   [ns-sym & filters]
     (let [ns (or (find-ns ns-sym) (throw (new Exception (str "No namespace: " ns-sym))))]
-      (if (nil? filters)
+      (cond
+        (nil? filters)
         (.referAll ^clojure.lang.Namespace *ns* ns)
+        (and (= (first filters) :exclude) (nil? (nnext filters)))
+        (.referAll ^clojure.lang.Namespace *ns* ns (seq (second filters)))
+        :else
         (let [fs (apply hash-map filters)
               nspublics (ns-publics ns)
               rename (or (:rename fs) {})
@@ -5598,10 +5599,13 @@
   it were a macro. Cannot be used with variadic (&) args."
   {:added "1.0"}
   [name & decl]
-  (let [[pre-args [args expr]] (split-with (comp not vector?) decl)]
+  (let [[pre-args [args expr]] (split-with (comp not vector?) decl)
+        doc (when (string? (first pre-args)) (first pre-args))
+        pre-args (if doc (next pre-args) pre-args)
+        m (if (map? (first pre-args)) (first pre-args) {})
+        m (assoc m :inline `(fn ~name ~args ~expr))]
     `(do
-       (defn ~name ~@pre-args ~args ~(apply (eval (list `fn args expr)) args))
-       (alter-meta! (var ~name) assoc :inline (fn ~name ~args ~expr))
+       (defn ~name ~@(when doc [doc]) ~m ~args ~(apply (eval (list `fn args expr)) args))
        (var ~name))))
 
 (defn empty
@@ -7138,12 +7142,42 @@ fails, attempts to require sym's namespace and retries."
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;; helper files ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 (alter-meta! (find-ns 'clojure.core) assoc :doc "Fundamental library of the Clojure language")
-(load "core_proxy")
-(load "core_print")
-(load "genclass")
-(load "core_deftype")
-(load "core/protocols")
-(load "gvec")
+
+(defn- defer-load-vars [^clojure.lang.Namespace ns ^String scriptbase syms macro?]
+  (loop [s (seq syms)]
+    (when s
+      (let [^clojure.lang.Var v (.intern ns (first s))]
+        (.bindRootLazyLoad v scriptbase (boolean macro?)))
+      (recur (next s)))))
+
+(def ^:dynamic *print-length* nil)
+(def ^:dynamic *print-level* nil)
+(def ^:dynamic *verbose-defrecords* false)
+(def ^:dynamic *print-namespace-maps* true)
+
+(if *compile-files*
+  (do
+    (load "core_proxy")
+    (load "core_print")
+    (load "genclass")
+    (load "core_deftype")
+    (load "core/protocols")
+    (load "gvec"))
+  (do
+    (defer-load-vars *ns* "clojure/core_proxy"
+      '[method-sig proxy-name get-proxy-class construct-proxy init-proxy update-proxy proxy-mappings proxy-call-with-super bean] false)
+    (defer-load-vars *ns* "clojure/core_proxy"
+      '[proxy proxy-super] true)
+    (defer-load-vars *ns* "clojure/core_print"
+      '[print-method print-dup print-simple print-ctor primitives-classnames StackTraceElement->vec Throwable->map PrintWriter-on print-initialized] false)
+    (defer-load-vars *ns* "clojure/genclass"
+      '[gen-class gen-interface] true)
+    (defer-load-vars *ns* "clojure/gvec"
+      '[EMPTY-NODE vector-of] false)
+    (let [pns (create-ns 'clojure.core.protocols)]
+      (defer-load-vars pns "clojure/core/protocols"
+        '[CollReduce coll-reduce InternalReduce internal-reduce iterator-reduce! IKVReduce kv-reduce Datafiable datafy Navigable nav] false))
+    (load "core_deftype")))
 
 (defn stream-reduce!
   "Works like reduce but takes a java.util.stream.BaseStream as its source.
@@ -7191,7 +7225,11 @@ fails, attempts to require sym's namespace and retries."
      (catch ClassNotFoundException _#)))
 
 (when-class "java.sql.Timestamp"
-  (load "instant"))
+  (if *compile-files*
+    (load "instant")
+    (let [ins (create-ns 'clojure.instant)]
+      (defer-load-vars ins "clojure/instant"
+        '[read-instant-date read-instant-calendar read-instant-timestamp parse-timestamp validated] false))))
 
 (defprotocol Inst
   (inst-ms* [inst]))
@@ -7216,7 +7254,11 @@ fails, attempts to require sym's namespace and retries."
   java.time.Instant
   (inst-ms* [inst] (.toEpochMilli ^java.time.Instant inst)))
 
-(load "uuid")
+(if *compile-files*
+  (load "uuid")
+  (let [uns (create-ns 'clojure.uuid)]
+    (defer-load-vars uns "clojure/uuid"
+      '[default-uuid-reader] false)))
 
 (defn uuid?
   "Return true if x is a java.util.UUID"
@@ -7252,28 +7294,6 @@ fails, attempts to require sym's namespace and retries."
        (clojure.core.protocols/coll-reduce coll f val))))
 
 (alter-var-root #'reduce1 (fn [_] reduce))
-
-(extend-protocol clojure.core.protocols/IKVReduce
- nil
- (kv-reduce
-  [_ f init]
-  init)
-
- ;;slow path default
- java.lang.Object
- (kv-reduce
-  [amap f init]
-  (reduce (fn [ret ^java.util.Map$Entry me]
-            (f ret
-               (.getKey me)
-               (.getValue me)))
-          init
-          amap))
-
- clojure.lang.IKVReduce
- (kv-reduce
-  [amap f init]
-  (.kvreduce amap f init)))
 
 (defn reduce-kv
   "Reduces an associative collection. f should be a function of 3
@@ -7542,32 +7562,33 @@ fails, attempts to require sym's namespace and retries."
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;; clojure version number ;;;;;;;;;;;;;;;;;;;;;;
 
-(let [^java.util.Properties
-      properties (with-open [version-stream (.getResourceAsStream
-                                             (clojure.lang.RT/baseLoader)
-                                             "clojure/version.properties")]
-                   (doto (new java.util.Properties)
-                     (.load version-stream)))
-      version-string (.getProperty properties "version")
-      [_ major minor incremental qualifier snapshot]
-      (re-matches
-       #"(\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z0-9_]+))?(?:-(SNAPSHOT))?"
-       version-string)
-      clojure-version {:major       (Integer/valueOf ^String major)
-                       :minor       (Integer/valueOf ^String minor)
-                       :incremental (Integer/valueOf ^String incremental)
-                       :qualifier   (if (= qualifier "SNAPSHOT") nil qualifier)}]
-  (def ^:dynamic *clojure-version*
-    (if (.contains version-string "SNAPSHOT")
-      (clojure.lang.RT/assoc clojure-version :interim true)
-      clojure-version)))
-
-(add-doc-and-meta *clojure-version*
-  "The version info for Clojure core, as a map containing :major :minor 
+(def ^:dynamic
+  ^{:doc "The version info for Clojure core, as a map containing :major :minor 
   :incremental and :qualifier keys. Feature releases may increment 
   :minor and/or :major, bugfix releases will increment :incremental. 
   Possible values of :qualifier include \"GA\", \"SNAPSHOT\", \"RC-x\" \"BETA-x\""
-  {:added "1.0"})
+    :added "1.0"}
+  *clojure-version*)
+(.bindRootLazyValue #'*clojure-version*
+  (fn []
+    (let [^java.util.Properties
+          properties (with-open [version-stream (.getResourceAsStream
+                                                 (clojure.lang.RT/baseLoader)
+                                                 "clojure/version.properties")]
+                       (doto (new java.util.Properties)
+                         (.load version-stream)))
+          version-string (.getProperty properties "version")
+          [_ major minor incremental qualifier snapshot]
+          (re-matches
+           (java.util.regex.Pattern/compile "(\\d+)\\.(\\d+)\\.(\\d+)(?:-([a-zA-Z0-9_]+))?(?:-(SNAPSHOT))?")
+           version-string)
+          clojure-version {:major       (Integer/valueOf ^String major)
+                           :minor       (Integer/valueOf ^String minor)
+                           :incremental (Integer/valueOf ^String incremental)
+                           :qualifier   (if (= qualifier "SNAPSHOT") nil qualifier)}]
+      (if (.contains version-string "SNAPSHOT")
+        (clojure.lang.RT/assoc clojure-version :interim true)
+        clojure-version))))
 
 (defn
   clojure-version 
@@ -8236,11 +8257,18 @@ fails, attempts to require sym's namespace and retries."
   [& xforms]
   (Eduction. (apply comp (butlast xforms)) (last xforms)))
 
-(defmethod print-method Eduction [c, ^Writer w]
-  (if *print-readably*
-    (do
-      (print-sequential "(" pr-on " " ")" c w))
-    (print-object c w)))
+(def ^:private print-sequential)
+(def ^:private print-object)
+
+(defn- register-eduction-print-method []
+  (defmethod print-method Eduction [c, ^Writer w]
+    (if *print-readably*
+      (do
+        (print-sequential "(" pr-on " " ")" c w))
+      (print-object c w))))
+
+(when *compile-files*
+  (register-eduction-print-method))
 
 (defn run!
   "Runs the supplied procedure (via reduce), for purposes of side

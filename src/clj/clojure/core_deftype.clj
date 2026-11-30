@@ -7,6 +7,7 @@
 ;   You must not remove this notice, or any other, from this software.
 
 (in-ns 'clojure.core)
+(import '(clojure.lang IPersistentMap PersistentHashMap RT) '(java.io Writer))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;; definterface ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

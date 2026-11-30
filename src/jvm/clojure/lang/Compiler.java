@@ -423,6 +423,7 @@ static class DefExpr implements Expr{
 	final static Method bindRootLazyMethod = Method.getMethod("void bindRootLazy(String, Class)");
 	final static Method setTagMethod = Method.getMethod("void setTag(clojure.lang.Symbol)");
 	final static Method setMetaMethod = Method.getMethod("void setMeta(clojure.lang.IPersistentMap)");
+	final static Method setMetaLazyMethod = Method.getMethod("void setMetaLazy(String, Class, int, boolean, boolean)");
 	final static Method setDynamicMethod = Method.getMethod("clojure.lang.Var setDynamic(boolean)");
 	final static Method symintern = Method.getMethod("clojure.lang.Symbol intern(String, String)");
 
@@ -527,6 +528,73 @@ static class DefExpr implements Expr{
 		return newKvs != null ? new MapExpr(newKvs) : meta;
 	}
 
+	private static boolean canDeferMeta(Expr m){
+		if(m instanceof ConstantExpr)
+			return ((ConstantExpr) m).val() instanceof IPersistentMap;
+		if(m instanceof MapExpr)
+			{
+			IPersistentVector kvs = ((MapExpr) m).keyvals;
+			for(int i = 0; i < kvs.count(); i += 2)
+				{
+				Expr k = (Expr) kvs.nth(i);
+				Expr v = (Expr) kvs.nth(i + 1);
+				if(!(k instanceof LiteralExpr))
+					return false;
+				if(!(v instanceof LiteralExpr || v instanceof LazyFnExpr))
+					return false;
+				}
+			return true;
+			}
+		return false;
+	}
+
+	private static boolean extractMetaBool(Expr m, Keyword key){
+		if(m instanceof ConstantExpr)
+			return RT.booleanCast(((IPersistentMap) ((ConstantExpr) m).val()).valAt(key));
+		if(m instanceof MapExpr)
+			{
+			IPersistentVector kvs = ((MapExpr) m).keyvals;
+			for(int i = 0; i < kvs.count(); i += 2)
+				{
+				Expr k = (Expr) kvs.nth(i);
+				if(k instanceof KeywordExpr && ((KeywordExpr) k).k == key)
+					{
+					Expr v = (Expr) kvs.nth(i + 1);
+					if(v instanceof LiteralExpr)
+						return RT.booleanCast(((LiteralExpr) v).val());
+					return true;
+					}
+				}
+			}
+		return false;
+	}
+
+	static void emitLazyMetaExpr(Expr m, ObjExpr metaObjx, GeneratorAdapter gen){
+		if(m instanceof ConstantExpr)
+			{
+			metaObjx.emitValue(((ConstantExpr) m).val(), gen);
+			gen.checkCast(IPERSISTENTMAP_TYPE);
+			return;
+			}
+		MapExpr me = (MapExpr) m;
+		IPersistentVector kvs = me.keyvals;
+		int n = kvs.count();
+		gen.push(n);
+		gen.newArray(OBJECT_TYPE);
+		for(int i = 0; i < n; i++)
+			{
+			gen.dup();
+			gen.push(i);
+			Expr e = (Expr) kvs.nth(i);
+			if(e instanceof LiteralExpr)
+				metaObjx.emitValue(((LiteralExpr) e).val(), gen);
+			else
+				e.emit(C.EXPRESSION, metaObjx, gen);
+			gen.arrayStore(OBJECT_TYPE);
+			}
+		gen.invokeStatic(RT_TYPE, MapExpr.mapUniqueKeysMethod);
+	}
+
 	public void emit(C context, ObjExpr objx, GeneratorAdapter gen){
 		objx.emitVar(gen, var);
 		if(isDynamic)
@@ -538,10 +606,28 @@ static class DefExpr implements Expr{
 			{
             if (initProvided || true)//includesExplicitMetadata((MapExpr) meta))
                 {
-                gen.dup();
-                rewriteDefMeta(meta).emit(C.EXPRESSION, objx, gen);
-                gen.checkCast(IPERSISTENTMAP_TYPE);
-                gen.invokeVirtual(VAR_TYPE, setMetaMethod);
+                Expr rewritten = rewriteDefMeta(meta);
+                if(objx.lazyMetas != null && canDeferMeta(rewritten))
+                	{
+                	int id = objx.lazyMetas.size();
+                	objx.lazyMetas.add(rewritten);
+                	boolean isPrivate = extractMetaBool(rewritten, Var.privateKey);
+                	boolean isMacro = extractMetaBool(rewritten, Var.macroKey);
+                	gen.dup();
+                	gen.push(objx.lazyMetaClassName);
+                	gen.push(objx.objtype);
+                	gen.push(id);
+                	gen.push(isPrivate);
+                	gen.push(isMacro);
+                	gen.invokeVirtual(VAR_TYPE, setMetaLazyMethod);
+                	}
+                else
+                	{
+                	gen.dup();
+                	rewritten.emit(C.EXPRESSION, objx, gen);
+                	gen.checkCast(IPERSISTENTMAP_TYPE);
+                	gen.invokeVirtual(VAR_TYPE, setMetaMethod);
+                	}
                 }
 			}
 		if(initProvided)
@@ -6448,6 +6534,8 @@ static public class ObjExpr implements Expr{
 	String internalName;
 	String thisName;
 	Type objtype;
+	ArrayList<Expr> lazyMetas = null;
+	String lazyMetaClassName = null;
 	public final Object tag;
 	//localbinding->itself
 	IPersistentMap closes = PersistentHashMap.EMPTY;
@@ -10294,8 +10382,11 @@ public static Object compile(Reader rdr, String sourcePath, String sourceName) t
 		{
 		//generate loader class
 		ObjExpr objx = new ObjExpr(null);
-		objx.internalName = sourcePath.replace(File.separator, "/").substring(0, sourcePath.lastIndexOf('.'))
-		                  + RT.LOADER_SUFFIX;
+		String baseInternalName = sourcePath.replace(File.separator, "/").substring(0, sourcePath.lastIndexOf('.'));
+		objx.internalName = baseInternalName + RT.LOADER_SUFFIX;
+		objx.lazyMetas = new ArrayList<Expr>();
+		String metaInternalName = baseInternalName + "__meta";
+		objx.lazyMetaClassName = metaInternalName.replace('/', '.');
 
 		objx.objtype = Type.getObjectType(objx.internalName);
 		ClassWriter cw = classWriter();
@@ -10410,6 +10501,11 @@ public static Object compile(Reader rdr, String sourcePath, String sourceName) t
 		cv.visitEnd();
 
 		writeClassFile(objx.internalName, cw.toByteArray());
+
+		if(!objx.lazyMetas.isEmpty())
+			{
+			emitLazyMetaClass(metaInternalName, objx.lazyMetas);
+			}
 		}
 	catch(LispReader.ReaderException e)
 		{
@@ -10420,6 +10516,91 @@ public static Object compile(Reader rdr, String sourcePath, String sourceName) t
 		Var.popThreadBindings();
 		}
 	return ret;
+}
+
+private static void emitLazyMetaClass(String metaInternalName, ArrayList<Expr> lazyMetas) throws IOException {
+	ObjExpr metaObjx = new ObjExpr(null);
+	metaObjx.internalName = metaInternalName;
+	metaObjx.objtype = Type.getObjectType(metaInternalName);
+	ClassWriter mcw = classWriter();
+	mcw.visit(JVM_BYTECODE_VERSION, ACC_PUBLIC + ACC_SUPER, metaInternalName, null, "java/lang/Object", null);
+
+	final int CHUNK_SIZE = 50;
+	int total = lazyMetas.size();
+	int numChunks = (total + CHUNK_SIZE - 1) / CHUNK_SIZE;
+	Method chunkMethodSig = Method.getMethod("clojure.lang.IPersistentMap meta(int)");
+
+	try
+		{
+		Var.pushThreadBindings(RT.map(RT.PRINT_DUP, RT.T));
+
+		for(int c = 0; c < numChunks; c++)
+			{
+			int start = c * CHUNK_SIZE;
+			int end = Math.min(start + CHUNK_SIZE, total);
+			int count = end - start;
+			GeneratorAdapter cgen = new GeneratorAdapter(ACC_PRIVATE + ACC_STATIC,
+			                                             Method.getMethod("clojure.lang.IPersistentMap __m" + c + "(int)"),
+			                                             null, null, mcw);
+			cgen.visitCode();
+			Label[] labels = new Label[count];
+			for(int i = 0; i < count; i++)
+				labels[i] = cgen.newLabel();
+			Label dflt = cgen.newLabel();
+			cgen.loadArg(0);
+			cgen.visitTableSwitchInsn(start, end - 1, dflt, labels);
+			for(int i = 0; i < count; i++)
+				{
+				cgen.mark(labels[i]);
+				DefExpr.emitLazyMetaExpr(lazyMetas.get(start + i), metaObjx, cgen);
+				cgen.returnValue();
+				}
+			cgen.mark(dflt);
+			cgen.visitInsn(ACONST_NULL);
+			cgen.returnValue();
+			cgen.endMethod();
+			}
+
+		GeneratorAdapter mgen = new GeneratorAdapter(ACC_PUBLIC + ACC_STATIC,
+		                                             chunkMethodSig,
+		                                             null, null, mcw);
+		mgen.visitCode();
+		if(numChunks == 1)
+			{
+			mgen.loadArg(0);
+			mgen.invokeStatic(metaObjx.objtype, Method.getMethod("clojure.lang.IPersistentMap __m0(int)"));
+			mgen.returnValue();
+			}
+		else
+			{
+			Label[] clabels = new Label[numChunks];
+			for(int c = 0; c < numChunks; c++)
+				clabels[c] = mgen.newLabel();
+			Label cdflt = mgen.newLabel();
+			mgen.loadArg(0);
+			mgen.push(CHUNK_SIZE);
+			mgen.visitInsn(IDIV);
+			mgen.visitTableSwitchInsn(0, numChunks - 1, cdflt, clabels);
+			for(int c = 0; c < numChunks; c++)
+				{
+				mgen.mark(clabels[c]);
+				mgen.loadArg(0);
+				mgen.invokeStatic(metaObjx.objtype, Method.getMethod("clojure.lang.IPersistentMap __m" + c + "(int)"));
+				mgen.returnValue();
+				}
+			mgen.mark(cdflt);
+			mgen.visitInsn(ACONST_NULL);
+			mgen.returnValue();
+			}
+		mgen.endMethod();
+		}
+	finally
+		{
+		Var.popThreadBindings();
+		}
+
+	mcw.visitEnd();
+	writeClassFile(metaInternalName, mcw.toByteArray());
 }
 
 

@@ -211,46 +211,68 @@ static void invalidateCoreCache(){
 }
 
 public void referAll(Namespace srcNs){
+	referAll(srcNs, null);
+}
+
+private IPersistentMap getCachedCoreResult(IPersistentMap srcMap){
+	IPersistentMap cSrc = cachedCoreSrc;
+	IPersistentMap cRes = cachedCoreResult;
+	if(cSrc == srcMap && cRes != null)
+		return cRes;
+	ITransientMap tmap = (ITransientMap) ((IEditableCollection) RT.DEFAULT_IMPORTS).asTransient();
+	for(ISeq s = srcMap.seq(); s != null; s = s.next())
+		{
+		IMapEntry e = (IMapEntry) s.first();
+		Object val = e.val();
+		if(val instanceof Var)
+			{
+			Var v = (Var) val;
+			if(v.ns == RT.CLOJURE_NS && v.isPublic())
+				{
+				Symbol sym = (Symbol) e.key();
+				Object existing = RT.DEFAULT_IMPORTS.valAt(sym);
+				if(existing == null || (existing != v && checkReplacement(sym, existing, v)))
+					tmap = tmap.assoc(sym, v);
+				}
+			}
+		}
+	IPersistentMap newMap = tmap.persistent();
+	cachedCoreResult = newMap;
+	cachedCoreSrc = srcMap;
+	return newMap;
+}
+
+public void referAll(Namespace srcNs, ISeq exclude){
 	IPersistentMap srcMap = srcNs.getMappings();
 	if(srcNs == RT.CLOJURE_NS)
 		{
 		IPersistentMap cur = getMappings();
 		if(cur == RT.DEFAULT_IMPORTS)
 			{
-			IPersistentMap cSrc = cachedCoreSrc;
-			IPersistentMap cRes = cachedCoreResult;
-			if(cSrc == srcMap && cRes != null)
+			IPersistentMap base = getCachedCoreResult(srcMap);
+			if(exclude == null)
 				{
-				if(mappings.compareAndSet(RT.DEFAULT_IMPORTS, cRes))
+				if(mappings.compareAndSet(RT.DEFAULT_IMPORTS, base))
 					return;
 				}
 			else
 				{
-				ITransientMap tmap = (ITransientMap) ((IEditableCollection) RT.DEFAULT_IMPORTS).asTransient();
-				for(ISeq s = srcMap.seq(); s != null; s = s.next())
+				IPersistentMap adjusted = base;
+				for(ISeq es = exclude; es != null; es = es.next())
 					{
-					IMapEntry e = (IMapEntry) s.first();
-					Object val = e.val();
-					if(val instanceof Var)
-						{
-						Var v = (Var) val;
-						if(v.ns == srcNs && v.isPublic())
-							{
-							Symbol sym = (Symbol) e.key();
-							Object existing = RT.DEFAULT_IMPORTS.valAt(sym);
-							if(existing == null || (existing != v && checkReplacement(sym, existing, v)))
-								tmap = tmap.assoc(sym, v);
-							}
-						}
+					Object sym = es.first();
+					Object defVal = RT.DEFAULT_IMPORTS.valAt(sym);
+					if(defVal != null)
+						adjusted = adjusted.assoc(sym, defVal);
+					else
+						adjusted = adjusted.without(sym);
 					}
-				IPersistentMap newMap = tmap.persistent();
-				cachedCoreResult = newMap;
-				cachedCoreSrc = srcMap;
-				if(mappings.compareAndSet(RT.DEFAULT_IMPORTS, newMap))
+				if(mappings.compareAndSet(RT.DEFAULT_IMPORTS, adjusted))
 					return;
 				}
 			}
 		}
+	IPersistentSet excludeSet = exclude != null ? PersistentHashSet.create(exclude) : null;
 	for(;;)
 		{
 		IPersistentMap cur = getMappings();
@@ -266,6 +288,8 @@ public void referAll(Namespace srcNs){
 				if(v.ns == srcNs && v.isPublic())
 					{
 					Symbol sym = (Symbol) e.key();
+					if(excludeSet != null && excludeSet.contains(sym))
+						continue;
 					Object existing = cur.valAt(sym);
 					if(existing == null)
 						{
@@ -282,8 +306,7 @@ public void referAll(Namespace srcNs){
 			}
 		if(!changed)
 			return;
-		IPersistentMap newMap = tmap.persistent();
-		if(mappings.compareAndSet(cur, newMap))
+		if(mappings.compareAndSet(cur, tmap.persistent()))
 			return;
 		}
 }

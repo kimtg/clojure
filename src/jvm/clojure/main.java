@@ -22,21 +22,35 @@ final static private Var LEGACY_REPL = RT.var("clojure.main", "legacy-repl");
 final static private Var LEGACY_SCRIPT = RT.var("clojure.main", "legacy-script");
 final static private Var MAIN = RT.var("clojure.main", "main");
 
+private static void loadMain() {
+    if (!MAIN.isBound()) {
+        synchronized (RT.REQUIRE_LOCK) {
+            if (!MAIN.isBound()) {
+                try {
+                    RT.load("clojure/main");
+                } catch (Exception e) {
+                    throw clojure.lang.Util.sneakyThrow(e);
+                }
+            }
+        }
+    }
+}
+
 public static void legacy_repl(String[] args) {
     RT.init();
-    REQUIRE.invoke(CLOJURE_MAIN);
+    loadMain();
     LEGACY_REPL.invoke(RT.seq(args));
 }
 
 public static void legacy_script(String[] args) {
     RT.init();
-    REQUIRE.invoke(CLOJURE_MAIN);
+    loadMain();
     LEGACY_SCRIPT.invoke(RT.seq(args));
 }
 
 public static void main(String[] args) {
     RT.init();
-    REQUIRE.invoke(CLOJURE_MAIN);
+    loadMain();
     MAIN.applyTo(RT.seq(args));
 }
 }
