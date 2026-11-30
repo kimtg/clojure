@@ -1561,7 +1561,7 @@
 
 (deftest test-iteration
   ;; equivalence to line-seq
-  (let [readme #(java.nio.file.Files/newBufferedReader (.toPath (java.io.File. "readme.txt")))]
+  (let [readme #(java.nio.file.Files/newBufferedReader (.toPath (java.io.File. "readme-original.txt")))]
     (is (= (with-open [r (readme)]
              (vec (iteration (fn [_] (.readLine r)))))
            (with-open [r (readme)]

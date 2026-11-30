@@ -33,8 +33,11 @@
       <source>build.xml</source>
     </file>
     <file>
-      <source>readme.txt</source>
+      <source>readme-original.txt</source>
       <filtered>true</filtered>
+    </file>
+    <file>
+      <source>README.md</source>
     </file>
     <file>
       <source>changes.md</source>
